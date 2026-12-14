@@ -182,14 +182,19 @@ static bool GBASIOLockstepDriverInit(struct GBASIODriver* driver) {
 static void GBASIOLockstepDriverDeinit(struct GBASIODriver* driver) {
 	struct GBASIOLockstepDriver* lockstep = (struct GBASIOLockstepDriver*) driver;
 	struct GBASIOLockstepCoordinator* coordinator = lockstep->coordinator;
-	MutexLock(&coordinator->mutex);
-	struct GBASIOLockstepPlayer* player = TableLookup(&coordinator->players, lockstep->lockstepId);
-	if (player) {
-		_removePlayer(coordinator, player);
+	if (coordinator) {
+		MutexLock(&coordinator->mutex);
+		struct GBASIOLockstepPlayer* player = TableLookup(&coordinator->players, lockstep->lockstepId);
+		if (player) {
+			_removePlayer(coordinator, player);
+		}
+		MutexUnlock(&coordinator->mutex);
 	}
-	MutexUnlock(&coordinator->mutex);
-	mTimingDeschedule(&lockstep->d.p->p->timing, &lockstep->event);
+	if (lockstep->d.p && lockstep->d.p->p) {
+		mTimingDeschedule(&lockstep->d.p->p->timing, &lockstep->event);
+	}
 	lockstep->lockstepId = 0;
+	lockstep->coordinator = NULL;
 }
 
 static void GBASIOLockstepDriverReset(struct GBASIODriver* driver) {

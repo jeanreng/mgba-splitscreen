@@ -71,10 +71,8 @@ static void _lockstepWake(struct mLockstepUser* user) {
 }
 
 static int _lockstepRequestedId(struct mLockstepUser* user) {
-	/* The driver asks which wire id this player wants; report the assigned
-	 * slot (0..3). The coordinator renumbers by attach order anyway. */
 	struct sp_player* p = (struct sp_player*) user;
-	return p->playerId;
+	return p->seatIndex;
 }
 
 static void _lockstepPlayerIdChanged(struct mLockstepUser* user, int id) {
@@ -92,6 +90,8 @@ static void _lockstepPlayerIdChanged(struct mLockstepUser* user, int id) {
 static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t romSize) {
 	memset(p, 0, sizeof(*p));
 	p->playerId = index;
+	p->seatIndex = index;
+	p->linkPlugged = false;
 
 	/* Per-player ROM copy: save data must not alias between players. */
 	p->romData = anonymousMemoryMap(romSize);
@@ -153,59 +153,86 @@ static bool _spLoadOne(struct sp_player* p, int index, const void* rom, size_t r
 	GBASIOLockstepDriverCreate(&p->driver, &p->lockstepUser);
 
 	p->core->loadROM(p->core, vfm);
+	if (p->core->board) {
+		struct GBA* gba = p->core->board;
+		size_t detected = GBASavedataSize(&gba->memory.savedata);
+		if (detected > 0 && detected <= GBA_SIZE_FLASH1M) p->saveSize = detected;
+	}
 	return true;
 }
 
-static void _spAttachLink(struct sp_manager* sp) {
-	int n = sp->nPlayers;
-	if (n < 2) {
-		return;
-	}
-	GBASIOLockstepCoordinatorInit(&sp->coordinator);
-	for (int i = 0; i < n; ++i) {
-		GBASIOLockstepCoordinatorAttach(&sp->coordinator, &sp->players[i].driver);
-	}
-	sp->linkAttached = true;
-	_spLog("[splitscreen] link attached: %d players on the virtual cable", n);
-}
-
-static void _spFinishLoad(struct sp_manager* sp, struct sp_video* vid) {
-	/* Attach link first, then load saves + reset (upstream defers save wiring
-	 * until after loadROM because the frontend copies into the buffer late;
-	 * here the buffer is ours, so wiring it before reset is safe and simpler). */
-	_spAttachLink(sp);
-	for (int i = 0; i < sp->nPlayers; ++i) {
-		struct sp_player* p = &sp->players[i];
-		struct VFile* save = VFileFromMemory(p->saveData, GBA_SIZE_FLASH1M);
-		if (!p->core->loadSave(p->core, save)) {
-			save->close(save);
-		}
-		if (sp->linkAttached) {
-			p->core->setPeripheral(p->core, mPERIPH_GBA_LINK_PORT, &p->driver);
-		}
-		p->core->reset(p->core);
-		p->lastFrameCounter = p->core->frameCounter(p->core);
-		(void) vid;
-	}
-	/* Audio buffer sized like upstream's libretro core: per-frame production
-	 * is rate * frameCycles / frequency (548.6 frames at the default 32768
-	 * Hz), with 2x headroom for blip jitter (mGBA hard-caps at 0x4000). Done
-	 * after reset so the rate is valid; SOUNDBIAS rate changes resize live in
-	 * retro_run. Also seeds each player's drain EMA. */
+static void _spAudioSetup(struct sp_manager* sp) {
 	for (int i = 0; i < sp->nPlayers; ++i) {
 		struct mCore* core = sp->players[i].core;
 		size_t samplesPerFrame = (size_t) (((uint64_t) core->audioSampleRate(core)
 			* (uint64_t) core->frameCycles(core)) / (uint64_t) core->frequency(core)) + 1;
 		size_t internal = samplesPerFrame * 2;
-		if (internal > 0x4000) {
-			internal = 0x4000;
-		}
+		if (internal > 0x4000) internal = 0x4000;
 		core->setAudioBufferSize(core, internal);
-		if (i == 0) {
-			sp->samplesPerFrame = samplesPerFrame;
-		}
+		if (i == 0) sp->samplesPerFrame = samplesPerFrame;
 		sp->audioEma[i] = (float) samplesPerFrame;
 	}
+}
+
+static void _spUnplugAll(struct sp_manager* sp) {
+	for (int i = 0; i < sp->nPlayers; ++i) {
+		struct sp_player* p = &sp->players[i];
+		if (p->core && p->linkPlugged) {
+			p->core->setPeripheral(p->core, mPERIPH_GBA_LINK_PORT, NULL);
+			p->linkPlugged = false;
+		}
+	}
+	if (sp->linkAttached) {
+		GBASIOLockstepCoordinatorDeinit(&sp->coordinator);
+		sp->linkAttached = false;
+	}
+}
+
+static int _spCountBits(unsigned mask, int n) {
+	int count = 0;
+	for (int i = 0; i < n; ++i) if (mask & (1u << i)) ++count;
+	return count;
+}
+
+static void _spPlugMask(struct sp_manager* sp, unsigned mask) {
+	int n = sp->nPlayers;
+	mask &= (n >= 31) ? 0xFFFFFFFFu : ((1u << n) - 1);
+	if (_spCountBits(mask, n) < 2) {
+		sp->linkMask = mask;
+		_spLog("[splitscreen] link unplugged (mask 0x%x, %d seats)", mask, n);
+		return;
+	}
+	GBASIOLockstepCoordinatorInit(&sp->coordinator);
+	int plugged = 0;
+	for (int i = 0; i < n; ++i) {
+		if (!(mask & (1u << i))) continue;
+		struct sp_player* p = &sp->players[i];
+		GBASIOLockstepCoordinatorAttach(&sp->coordinator, &p->driver);
+		p->core->setPeripheral(p->core, mPERIPH_GBA_LINK_PORT, &p->driver);
+		p->linkPlugged = true;
+		++plugged;
+	}
+	sp->linkAttached = true;
+	sp->linkMask = mask;
+	GBASIOLockstepCoordinatorSetFSSuppressed(&sp->coordinator, sp->fsSuppressed);
+	_spLog("[splitscreen] link mask 0x%x: %d of %d seats plugged", mask, plugged, n);
+}
+
+static void _spWireSaves(struct sp_manager* sp) {
+	for (int i = 0; i < sp->nPlayers; ++i) {
+		struct sp_player* p = &sp->players[i];
+		struct VFile* save = VFileFromMemory(p->saveData, GBA_SIZE_FLASH1M);
+		if (!save) continue;
+		if (!p->core->loadSave(p->core, save)) save->close(save);
+	}
+}
+
+static void _spFinishLoad(struct sp_manager* sp, struct sp_video* vid) {
+	unsigned mask = (sp->nPlayers >= 31) ? 0xFFFFFFFFu : ((1u << sp->nPlayers) - 1);
+	sp->linkMask = mask;
+	sp->needsBoot = true;
+	sp->linkAttached = false;
+	(void) vid;
 }
 
 bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSize,
@@ -236,7 +263,62 @@ bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSiz
 	return ok;
 }
 
+
+bool sp_load_roms(struct sp_manager* sp, int nPlayers,
+                  const void* const* roms, const size_t* romSizes,
+                  struct sp_video* vid) {
+	if (sp->nPlayers) sp_deinit(sp);
+	memset(sp, 0, sizeof(*sp));
+	_spResetAudioPost();
+	if (nPlayers < 1 || nPlayers > SP_MAX_PLAYERS || !roms || !romSizes) return false;
+	sp->nPlayers = nPlayers;
+	bool ok = true;
+	for (int i = 0; i < nPlayers && ok; ++i) {
+		if (!roms[i] || !romSizes[i]) { ok = false; break; }
+		ok = _spLoadOne(&sp->players[i], i, roms[i], romSizes[i]);
+		if (!ok) _spLog("[splitscreen] player %d failed to load", i);
+	}
+	if (ok) _spFinishLoad(sp, vid); else sp_deinit(sp);
+	return ok;
+}
+
+void sp_boot(struct sp_manager* sp, unsigned linkMask) {
+	if (!sp->nPlayers) return;
+	int n = sp->nPlayers;
+	linkMask &= (n >= 31) ? 0xFFFFFFFFu : ((1u << n) - 1);
+	if (_spCountBits(linkMask, n) < 2)
+		linkMask = (n >= 31) ? 0xFFFFFFFFu : ((1u << n) - 1);
+	_spWireSaves(sp);
+	_spUnplugAll(sp);
+	_spPlugMask(sp, linkMask);
+	for (int i = 0; i < n; ++i) {
+		struct sp_player* p = &sp->players[i];
+		p->asleep = false;
+		p->core->reset(p->core);
+		p->lastFrameCounter = p->core->frameCounter(p->core);
+		if (p->core->board) {
+			struct GBA* gba = p->core->board;
+			size_t detected = GBASavedataSize(&gba->memory.savedata);
+			if (detected > 0 && detected <= GBA_SIZE_FLASH1M) p->saveSize = detected;
+		}
+	}
+	_spAudioSetup(sp);
+	sp->needsBoot = false;
+	_spLog("[splitscreen] booted %d players, link mask 0x%x", n, sp->linkMask);
+}
+
+void sp_set_link_mask(struct sp_manager* sp, unsigned linkMask) {
+	if (!sp->nPlayers) return;
+	int n = sp->nPlayers;
+	linkMask &= (n >= 31) ? 0xFFFFFFFFu : ((1u << n) - 1);
+	if (sp->needsBoot) { sp->linkMask = linkMask; return; }
+	if (linkMask == sp->linkMask) return;
+	_spUnplugAll(sp);
+	_spPlugMask(sp, linkMask);
+}
+
 void sp_deinit(struct sp_manager* sp) {
+	_spUnplugAll(sp);
 	for (int i = 0; i < SP_MAX_PLAYERS; ++i) {
 		struct sp_player* p = &sp->players[i];
 		if (p->core) {
@@ -262,10 +344,8 @@ void sp_deinit(struct sp_manager* sp) {
 			p->romData = NULL;
 		}
 	}
-	if (sp->linkAttached) {
-		GBASIOLockstepCoordinatorDeinit(&sp->coordinator);
-		sp->linkAttached = false;
-	}
+	sp->linkAttached = false;
+	sp->needsBoot = false;
 	sp->nPlayers = 0;
 }
 
@@ -279,34 +359,19 @@ void sp_set_fs_assist(struct sp_manager* sp, bool on) {
 }
 
 void sp_reset(struct sp_manager* sp) {
+	if (!sp->nPlayers) return;
+	if (sp->needsBoot) { sp_boot(sp, sp->linkMask); return; }
+	unsigned mask = sp->linkMask;
+	_spUnplugAll(sp);
+	_spPlugMask(sp, mask);
 	for (int i = 0; i < sp->nPlayers; ++i) {
 		sp->players[i].asleep = false;
+		sp->players[i].core->reset(sp->players[i].core);
 		sp->players[i].lastFrameCounter = sp->players[i].core->frameCounter(sp->players[i].core);
 	}
-	/* The coordinator carries round state across a reset; tear the link layer
-	 * down cleanly and re-attach (mirrors the app's mgs_reset_sio after state
-	 * import). Drivers must be detached BEFORE the coordinator dies, or their
-	 * stale lockstepIds point into a freed table on the next reset. */
-	if (sp->linkAttached) {
-		for (int i = 0; i < sp->nPlayers; ++i) {
-			GBASIOLockstepCoordinatorDetach(&sp->coordinator, &sp->players[i].driver);
-		}
-		GBASIOLockstepCoordinatorDeinit(&sp->coordinator);
-		GBASIOLockstepCoordinatorInit(&sp->coordinator);
-		for (int i = 0; i < sp->nPlayers; ++i) {
-			GBASIOLockstepCoordinatorAttach(&sp->coordinator, &sp->players[i].driver);
-		}
-		/* CoordinatorInit restores library defaults; re-apply the host's
-		 * FS-assist policy so a reset can't silently re-enable the kick. */
-		GBASIOLockstepCoordinatorSetFSSuppressed(&sp->coordinator, sp->fsSuppressed);
-	}
-	for (int i = 0; i < sp->nPlayers; ++i) {
-		sp->players[i].core->reset(sp->players[i].core);
-	}
-	_spLog("[splitscreen] %d players reset", sp->nPlayers);
+	_spLog("[splitscreen] %d players reset (mask 0x%x)", sp->nPlayers, sp->linkMask);
 }
 
-/* ---- Frame loop (port of the Rust cooperative stepping) ---- */
 
 bool sp_run_frame(struct sp_manager* sp, void (*poll)(void),
                   uint32_t (*readKeys)(unsigned port)) {

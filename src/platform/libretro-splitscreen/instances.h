@@ -76,6 +76,8 @@ struct sp_player {
 	struct GBASIOLockstepDriver driver;
 	bool asleep;
 	int playerId;              /* wire id assigned by the coordinator */
+	int seatIndex;             /* stable seat 0..3; requested wire preference */
+	bool linkPlugged;          /* lockstep driver is the live SIO peripheral */
 	uint32_t lastFrameCounter;
 	uint32_t framesProduced;
 	void* romData;             /* per-player private ROM copy (mmap) */
@@ -88,7 +90,9 @@ struct sp_manager {
 	struct sp_player players[SP_MAX_PLAYERS];
 	int nPlayers;
 	struct GBASIOLockstepCoordinator coordinator;
-	bool linkAttached;         /* true when nPlayers > 1 (link wired up) */
+	bool linkAttached;         /* coordinator is alive, not "nPlayers > 1" */
+	unsigned linkMask;         /* bit i set = seat i is plugged into the cable */
+	bool needsBoot;            /* cores exist; save+reset waits for frontend SRAM fill */
 	bool fsSuppressed;         /* host FS-assist policy, re-applied on reset */
 	unsigned stallRun;         /* consecutive 0-step frames (stall watchdog) */
 	/* Audio pacing + post-processing. EMA is seeded at load from the
@@ -113,11 +117,24 @@ struct sp_video {
 	size_t outSize;
 };
 
-/* Load `nPlayers` copies of `rom` (all players may share the same source
- * buffer; each player gets its own memory copy + save). Returns true on
- * success; on failure sp_deinit leaves the manager zeroed. */
+/* Load N copies of one ROM. Does not reset: call sp_boot after the frontend
+ * has copied SRAM into the buffers (retro_get_memory_* is valid on return). */
 bool sp_load(struct sp_manager* sp, int nPlayers, const void* rom, size_t romSize,
              struct sp_video* vid);
+
+/* Same as sp_load, but each seat gets its own ROM (roms[i] / romSizes[i]). */
+bool sp_load_roms(struct sp_manager* sp, int nPlayers,
+                  const void* const* roms, const size_t* romSizes,
+                  struct sp_video* vid);
+
+/* Wire battery saves, plug seats in linkMask, and reset. Call once after the
+ * frontend has filled save RAM. */
+void sp_boot(struct sp_manager* sp, unsigned linkMask);
+
+/* Plug or unplug seats without resetting the games. Bit i set = seat i on the
+ * cable. Unplugged seats keep running; plugged games only see other plugged
+ * seats (wire ids reassigned in seat order; lowest plugged seat is parent). */
+void sp_set_link_mask(struct sp_manager* sp, unsigned linkMask);
 
 /* Deinit everything (safe on a zeroed manager). */
 void sp_deinit(struct sp_manager* sp);

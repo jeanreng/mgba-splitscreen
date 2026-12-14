@@ -25,10 +25,13 @@
 #include <mgba-util/vfs.h>
 
 #include "instances.h"
+#include <mgba/internal/gba/memory.h>
 #include "instances_menu.h"
 #include <mgba/internal/gba/sio/lockstep.h>
 
 #include <stdio.h>
+#include <fcntl.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,8 +63,13 @@ static bool fsAssistOpt = false;
 static bool overlaysOpt = true;
 static bool lowPassOpt = false;  /* audio post: single-pole low-pass */
 static bool limiterOpt = true;   /* audio post: soft-knee limiter */
+static unsigned linkMaskOpt = 0xF;
+static unsigned linkMaskApplied = 0xFFFFFFFF;
 static unsigned advertisedRate; /* audio rate last sent via SET_SYSTEM_AV_INFO */
 static bool coreOptionsChanged; /* option visibility changed since last poll */
+static time_t lastAutosaveTime;
+static char saveDir[PATH_MAX];
+static bool haveSaveDir;
 
 /* The upstream keymap order: libretro pad -> GBA keymask bit. */
 static const int keymap[] = {
@@ -81,6 +89,10 @@ static const int keymap[] = {
 #define RETRO_GAME_TYPE_GBA_LINK_2P 0x201
 #define RETRO_GAME_TYPE_GBA_LINK_3P 0x202
 #define RETRO_GAME_TYPE_GBA_LINK_4P 0x203
+#define RETRO_GAME_TYPE_GBA_LINK_2P_SAVES 0x211
+#define RETRO_GAME_TYPE_GBA_LINK_3P_SAVES 0x212
+#define RETRO_GAME_TYPE_GBA_LINK_4P_SAVES 0x213
+#define SP_AUTOSAVE_INTERVAL_SEC 10
 
 /* Per-instance subsystem memory ids (TGB Dual's convention: >= 0x100). */
 #define SP_MEMORY_P2 0x100
@@ -126,6 +138,9 @@ static struct retro_core_option_v2_definition _optionDefs[] = {
 	{ "splitscreen_overlays", "Player outlines & badges", NULL,
 	  "Colored border and P-number tag on each player's screen (like the app).",
 	  NULL, NULL, { { NULL, NULL } }, "on" },
+	{ "splitscreen_link_mask", "Link cable (live)", NULL,
+	  "Which seats stay plugged. Unplugged seats keep running; linked games only see the plugged seats. Applies without reload.",
+	  NULL, NULL, { { NULL, NULL } }, "all" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 
@@ -215,6 +230,14 @@ static void _initOptionDefs(void) {
 	_setValues(&_optionDefs[5], valsLimiter, 2);
 	_setValues(&_optionDefs[6], valsAssist, 2);
 	_setValues(&_optionDefs[7], valsOverlays, 2);
+	static const struct retro_core_option_value valsLink[] = {
+		{ "all", "All seats" }, { "p1+p2", "P1 + P2" }, { "p1+p3", "P1 + P3" },
+		{ "p1+p4", "P1 + P4" }, { "p2+p3", "P2 + P3" }, { "p2+p4", "P2 + P4" },
+		{ "p3+p4", "P3 + P4" }, { "p1+p2+p3", "P1 + P2 + P3" }, { "p1+p2+p4", "P1 + P2 + P4" },
+		{ "p1+p3+p4", "P1 + P3 + P4" }, { "p2+p3+p4", "P2 + P3 + P4" },
+		{ "p1", "P1 only (cable off)" }, { "none", "Unplugged" },
+	};
+	_setValues(&_optionDefs[8], valsLink, sizeof(valsLink) / sizeof(*valsLink));
 	_setLayoutValues(0);
 }
 
@@ -259,10 +282,32 @@ static const struct retro_subsystem_rom_info _gba_roms4[] = {
 	SP_ROM_INFO(4, _gba4_mem),
 };
 
+#define SP_SAVE_INFO(n) \
+	{ "Player " #n " save (.srm/.sav/.sav2/.sav3/.sav4)", "srm|sav|sav2|sav3|sav4", false, false, false, NULL, 0 }
+
+static const struct retro_subsystem_rom_info _gba_saves2[] = {
+	SP_ROM_INFO(1, _gba1_mem), SP_SAVE_INFO(1),
+	SP_ROM_INFO(2, _gba2_mem), SP_SAVE_INFO(2),
+};
+static const struct retro_subsystem_rom_info _gba_saves3[] = {
+	SP_ROM_INFO(1, _gba1_mem), SP_SAVE_INFO(1),
+	SP_ROM_INFO(2, _gba2_mem), SP_SAVE_INFO(2),
+	SP_ROM_INFO(3, _gba3_mem), SP_SAVE_INFO(3),
+};
+static const struct retro_subsystem_rom_info _gba_saves4[] = {
+	SP_ROM_INFO(1, _gba1_mem), SP_SAVE_INFO(1),
+	SP_ROM_INFO(2, _gba2_mem), SP_SAVE_INFO(2),
+	SP_ROM_INFO(3, _gba3_mem), SP_SAVE_INFO(3),
+	SP_ROM_INFO(4, _gba4_mem), SP_SAVE_INFO(4),
+};
+
 static const struct retro_subsystem_info _subsystems[] = {
 	{ "GBA Link 2 Player", "gba_link_2p", _gba_roms2, 2, RETRO_GAME_TYPE_GBA_LINK_2P },
 	{ "GBA Link 3 Player", "gba_link_3p", _gba_roms3, 3, RETRO_GAME_TYPE_GBA_LINK_3P },
 	{ "GBA Link 4 Player", "gba_link_4p", _gba_roms4, 4, RETRO_GAME_TYPE_GBA_LINK_4P },
+	{ "GBA Link 2 Player + Saves", "gba_link_2p_saves", _gba_saves2, 4, RETRO_GAME_TYPE_GBA_LINK_2P_SAVES },
+	{ "GBA Link 3 Player + Saves", "gba_link_3p_saves", _gba_saves3, 6, RETRO_GAME_TYPE_GBA_LINK_3P_SAVES },
+	{ "GBA Link 4 Player + Saves", "gba_link_4p_saves", _gba_saves4, 8, RETRO_GAME_TYPE_GBA_LINK_4P_SAVES },
 	{ NULL, NULL, NULL, 0, 0 },
 };
 
@@ -378,6 +423,25 @@ static void _readOptions(void) {
 		overlaysOpt = strcmp(var.value, "on") == 0;
 	}
 
+	var.key = "splitscreen_link_mask";
+	linkMaskOpt = 0xF;
+	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+		const char* v = var.value;
+		if (strcmp(v, "all") == 0) linkMaskOpt = 0xF;
+		else if (strcmp(v, "p1+p2") == 0) linkMaskOpt = 0x3;
+		else if (strcmp(v, "p1+p3") == 0) linkMaskOpt = 0x5;
+		else if (strcmp(v, "p1+p4") == 0) linkMaskOpt = 0x9;
+		else if (strcmp(v, "p2+p3") == 0) linkMaskOpt = 0x6;
+		else if (strcmp(v, "p2+p4") == 0) linkMaskOpt = 0xA;
+		else if (strcmp(v, "p3+p4") == 0) linkMaskOpt = 0xC;
+		else if (strcmp(v, "p1+p2+p3") == 0) linkMaskOpt = 0x7;
+		else if (strcmp(v, "p1+p2+p4") == 0) linkMaskOpt = 0xB;
+		else if (strcmp(v, "p1+p3+p4") == 0) linkMaskOpt = 0xD;
+		else if (strcmp(v, "p2+p3+p4") == 0) linkMaskOpt = 0xE;
+		else if (strcmp(v, "p1") == 0) linkMaskOpt = 0x1;
+		else if (strcmp(v, "none") == 0) linkMaskOpt = 0x0;
+	}
+
 	/* A persisted value may name a view the current session cannot show (e.g.
 	 * a saved quadrant layout after dropping to 2 players); fall back to Auto. */
 	if (!_layoutValidFor((int) sp.nPlayers ? (int) sp.nPlayers : pendingPlayers, layoutOpt)) {
@@ -476,14 +540,189 @@ static void _geometryFromPlayers(int n) {
 	_applyGeometry();
 }
 
-static bool _doLoad(int nPlayers, const void* data, size_t size, const char* path) {
-	if (!sp_load(&sp, nPlayers, data, size, &vid)) {
+static unsigned _maskFor(int nPlayers) {
+	unsigned all = (nPlayers >= 31) ? 0xFFFFFFFFu : ((1u << nPlayers) - 1);
+	return linkMaskOpt & all;
+}
+
+static void _overlaySave(int seat, const void* data, size_t size) {
+	if (!data || !size || seat < 0 || seat >= sp.nPlayers || !sp.players[seat].saveData) return;
+	size_t cap = sp.players[seat].saveSize ? sp.players[seat].saveSize : GBA_SIZE_FLASH1M;
+	if (size > cap) size = cap;
+	memcpy(sp.players[seat].saveData, data, size);
+}
+
+static void _refreshSaveDir(void) {
+	haveSaveDir = false;
+	saveDir[0] = '\0';
+	const char* dir = NULL;
+	if (environCallback && environCallback(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) && dir && dir[0]) {
+		snprintf(saveDir, sizeof(saveDir), "%s", dir);
+		haveSaveDir = true;
+		return;
+	}
+	dir = NULL;
+	if (environCallback && environCallback(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir && dir[0]) {
+		snprintf(saveDir, sizeof(saveDir), "%s", dir);
+		haveSaveDir = true;
+	}
+}
+
+static bool _romBasename(char* out, size_t outSize, const char* romPathIn) {
+	if (!romPathIn || !romPathIn[0] || !out || outSize < 2) return false;
+	const char* base = romPathIn;
+	const char* slash = strrchr(romPathIn, '/');
+#ifdef _WIN32
+	const char* bslash = strrchr(romPathIn, '\\');
+	if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+	if (slash) base = slash + 1;
+	snprintf(out, outSize, "%s", base);
+	char* dot = strrchr(out, '.');
+	if (dot) *dot = '\0';
+	return out[0] != '\0';
+}
+
+static void _joinPath(char* out, size_t outSize, const char* dir, const char* name) {
+	size_t dlen = strlen(dir);
+	if (dlen > 0 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\')) {
+		snprintf(out, outSize, "%s%s", dir, name);
+	} else {
+#ifdef _WIN32
+		snprintf(out, outSize, "%s\\%s", dir, name);
+#else
+		snprintf(out, outSize, "%s/%s", dir, name);
+#endif
+	}
+}
+
+static bool _seatSavePath(char* out, size_t outSize, const char* romPathIn, int seat, bool preferSaveDir) {
+	if (!out || outSize < 8 || seat < 0 || seat >= SP_MAX_PLAYERS) return false;
+	char base[PATH_MAX];
+	if (!_romBasename(base, sizeof(base), romPathIn ? romPathIn : romPath)) return false;
+	char name[PATH_MAX];
+	if (seat == 0) snprintf(name, sizeof(name), "%s.sav", base);
+	else snprintf(name, sizeof(name), "%s.sav%d", base, seat + 1);
+
+	if (preferSaveDir) {
+		if (!haveSaveDir) _refreshSaveDir();
+		if (haveSaveDir && saveDir[0]) {
+			_joinPath(out, outSize, saveDir, name);
+			return true;
+		}
+	}
+	if (romPathIn && romPathIn[0]) {
+		snprintf(out, outSize, "%s", romPathIn);
+	} else if (havePath && romPath[0]) {
+		snprintf(out, outSize, "%s", romPath);
+	} else {
 		return false;
 	}
+	char* slash = strrchr(out, '/');
+#ifdef _WIN32
+	char* bslash = strrchr(out, '\\');
+	if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+	char* dirend = slash ? slash + 1 : out;
+	*dirend = '\0';
+	size_t len = strlen(out);
+	snprintf(out + len, outSize - len, "%s", name);
+	return true;
+}
+
+static bool _tryLoadSeatFile(int seat, const char* path) {
+	struct VFile* vf = VFileOpen(path, O_RDONLY);
+	if (!vf) return false;
+	ssize_t sz = vf->size(vf);
+	if (sz <= 0) { vf->close(vf); return false; }
+	size_t cap = sp.players[seat].saveSize ? sp.players[seat].saveSize : GBA_SIZE_FLASH1M;
+	size_t n = (size_t) sz;
+	if (n > cap) n = cap;
+	vf->seek(vf, 0, SEEK_SET);
+	bool ok = vf->read(vf, sp.players[seat].saveData, n) == (ssize_t) n;
+	vf->close(vf);
+	if (ok) {
+		char msg[192];
+		snprintf(msg, sizeof(msg), "P%d save loaded from %s (%u bytes)", seat + 1, path, (unsigned) n);
+		_spLogLine(msg);
+	}
+	return ok;
+}
+
+static void _loadSidecarSaves(int nPlayers, const char* romPathIn) {
+	if (nPlayers < 1) return;
+	_refreshSaveDir();
+	char path[PATH_MAX];
+	for (int seat = 0; seat < nPlayers; ++seat) {
+		bool loaded = false;
+		if (_seatSavePath(path, sizeof(path), romPathIn, seat, true)) {
+			loaded = _tryLoadSeatFile(seat, path);
+		}
+		if (!loaded && romPathIn && romPathIn[0]) {
+			char beside[PATH_MAX];
+			if (_seatSavePath(beside, sizeof(beside), romPathIn, seat, false)) {
+				if (strcmp(beside, path) != 0)
+					loaded = _tryLoadSeatFile(seat, beside);
+			}
+		}
+	}
+}
+
+static void _flushSidecarSaves(void) {
+	if (!sp.nPlayers || sp.needsBoot) return;
+	if (!havePath && !haveSaveDir) return;
+	_refreshSaveDir();
+	char path[PATH_MAX];
+	for (int seat = 0; seat < sp.nPlayers; ++seat) {
+		struct sp_player* p = &sp.players[seat];
+		if (!p->saveData || !p->saveSize) continue;
+		if (!_seatSavePath(path, sizeof(path), havePath ? romPath : NULL, seat, true)) continue;
+		struct VFile* vf = VFileOpen(path, O_WRONLY | O_CREAT | O_TRUNC);
+		if (!vf) {
+			char msg[192];
+			snprintf(msg, sizeof(msg), "P%d save write failed: %s", seat + 1, path);
+			_spLogLine(msg);
+			continue;
+		}
+		size_t n = p->saveSize;
+		if (n > GBA_SIZE_FLASH1M) n = GBA_SIZE_FLASH1M;
+		ssize_t wrote = vf->write(vf, p->saveData, n);
+		vf->close(vf);
+		if (wrote != (ssize_t) n) {
+			char msg[192];
+			snprintf(msg, sizeof(msg), "P%d save short write to %s", seat + 1, path);
+			_spLogLine(msg);
+		}
+	}
+	lastAutosaveTime = time(NULL);
+}
+
+static void _autosaveTick(void) {
+	if (!sp.nPlayers || sp.needsBoot) return;
+	if (!havePath && !haveSaveDir) return;
+	time_t now = time(NULL);
+	if (lastAutosaveTime == 0) {
+		lastAutosaveTime = now;
+		return;
+	}
+	if (now - lastAutosaveTime >= SP_AUTOSAVE_INTERVAL_SEC) {
+		_flushSidecarSaves();
+	}
+}
+
+static bool _doLoad(int nPlayers, const void* data, size_t size, const char* path) {
+	if (!sp_load(&sp, nPlayers, data, size, &vid)) return false;
+	_refreshSaveDir();
+	if (path && path[0]) {
+		_loadSidecarSaves(nPlayers, path);
+	}
+	sp_boot(&sp, _maskFor(nPlayers));
+	linkMaskApplied = sp.linkMask;
+	lastAutosaveTime = time(NULL);
 	advertisedRate = sp.players[0].core->audioSampleRate(sp.players[0].core);
 	_geometryFromPlayers(nPlayers);
 	_applyFsAssist();
-	_setLayoutValues(nPlayers); /* rebuild the menu for this session size */
+	_setLayoutValues(nPlayers);
 	_updateOptionVisibility();
 	char msg[96];
 	snprintf(msg, sizeof(msg), "loaded %d player%s%s", nPlayers,
@@ -530,6 +769,8 @@ void retro_set_environment(retro_environment_t env) {
 				  "Four Swords link handshake assist; off|on" },
 				{ "splitscreen_overlays",
 				  "Player outlines & badges; on|off" },
+				{ "splitscreen_link_mask",
+				  "Link cable (live); all|p1+p2|p1+p3|p1+p4|p2+p3|p2+p4|p3+p4|p1+p2+p3|p1+p2+p4|p1+p3+p4|p2+p3+p4|p1|none" },
 				{ NULL, NULL },
 			};
 			environCallback(RETRO_ENVIRONMENT_SET_VARIABLES, vars);
@@ -625,6 +866,7 @@ void retro_init(void) {
 }
 
 void retro_deinit(void) {
+	_flushSidecarSaves();
 	sp_deinit(&sp);
 	free(vid.out);
 	memset(&vid, 0, sizeof(vid));
@@ -682,6 +924,24 @@ void retro_run(void) {
 
 	/* Option updates are cheap; layout/audio/focus changes apply live. */
 	_readOptions();
+	if (sp.needsBoot && sp.nPlayers) {
+		sp_boot(&sp, _maskFor(sp.nPlayers));
+		linkMaskApplied = sp.linkMask;
+		lastAutosaveTime = time(NULL);
+		advertisedRate = sp.players[0].core->audioSampleRate(sp.players[0].core);
+		_geometryFromPlayers(sp.nPlayers);
+		_applyFsAssist();
+		_setLayoutValues(sp.nPlayers);
+		_updateOptionVisibility();
+	} else if (sp.nPlayers && !sp.needsBoot) {
+		unsigned want = _maskFor(sp.nPlayers);
+		if (want != linkMaskApplied) {
+			sp_set_link_mask(&sp, want);
+			linkMaskApplied = sp.linkMask;
+			_applyFsAssist();
+		}
+	}
+	_autosaveTick();
 	vid.layout = layoutOpt;
 	vid.audio = audioOpt;
 	vid.focused = focusedOpt;
@@ -758,51 +1018,81 @@ bool retro_load_game(const struct retro_game_info* game) {
 
 bool retro_load_game_special(unsigned game_type, const struct retro_game_info* info, size_t num_info) {
 	int n = 0;
+	bool withSaves = false;
 	switch (game_type) {
-	case RETRO_GAME_TYPE_GBA_LINK_2P:
-		n = 2;
-		break;
-	case RETRO_GAME_TYPE_GBA_LINK_3P:
-		n = 3;
-		break;
-	case RETRO_GAME_TYPE_GBA_LINK_4P:
-		n = 4;
-		break;
+	case RETRO_GAME_TYPE_GBA_LINK_2P: n = 2; break;
+	case RETRO_GAME_TYPE_GBA_LINK_3P: n = 3; break;
+	case RETRO_GAME_TYPE_GBA_LINK_4P: n = 4; break;
+	case RETRO_GAME_TYPE_GBA_LINK_2P_SAVES: n = 2; withSaves = true; break;
+	case RETRO_GAME_TYPE_GBA_LINK_3P_SAVES: n = 3; withSaves = true; break;
+	case RETRO_GAME_TYPE_GBA_LINK_4P_SAVES: n = 4; withSaves = true; break;
 	default:
 		_spLogLine("unsupported subsystem type");
 		return false;
 	}
-	if (num_info < (size_t) n) {
+	size_t need = withSaves ? (size_t) n * 2 : (size_t) n;
+	if (num_info < need) {
 		char msg[96];
-		snprintf(msg, sizeof(msg), "subsystem needs %d ROMs, got %u", n, (unsigned) num_info);
+		snprintf(msg, sizeof(msg), "subsystem needs %u files, got %u", (unsigned) need, (unsigned) num_info);
 		_spLogLine(msg);
 		return false;
 	}
-	/* All entries must be GBA ROMs; player 1's is the primary content. */
-	size_t size = info[0].size;
-	romCopySize = size;
+	const void* roms[SP_MAX_PLAYERS];
+	size_t romSizes[SP_MAX_PLAYERS];
+	const void* saves[SP_MAX_PLAYERS];
+	size_t saveSizes[SP_MAX_PLAYERS];
+	for (int i = 0; i < n; ++i) {
+		const struct retro_game_info* rom = withSaves ? &info[i * 2] : &info[i];
+		if (!rom->data || !rom->size) {
+			_spLogLine("subsystem ROM slot is empty");
+			return false;
+		}
+		roms[i] = rom->data;
+		romSizes[i] = rom->size;
+		saves[i] = NULL;
+		saveSizes[i] = 0;
+		if (withSaves) {
+			const struct retro_game_info* sav = &info[i * 2 + 1];
+			if (sav->data && sav->size) {
+				saves[i] = sav->data;
+				saveSizes[i] = sav->size;
+			}
+		}
+	}
+	_readOptions();
+	_refreshSaveDir();
+	if (!sp_load_roms(&sp, n, roms, romSizes, &vid)) {
+		_spLogLine("subsystem ROM load failed");
+		return false;
+	}
+	for (int i = 0; i < n; ++i) {
+		_overlaySave(i, saves[i], saveSizes[i]);
+	}
+	romCopySize = romSizes[0];
+	free(romCopy);
 	romCopy = malloc(romCopySize);
-	memcpy(romCopy, info[0].data, romCopySize);
+	if (romCopy) memcpy(romCopy, roms[0], romCopySize);
 	if (info[0].path) {
 		snprintf(romPath, sizeof(romPath), "%s", info[0].path);
 		havePath = true;
 	} else {
 		havePath = false;
 	}
-	_readOptions();
-	/* Spec edge case: distinct ROMs per player are NOT loaded yet — v1 links
-	 * N copies of the primary ROM (matches the quick path). When we support
-	 * per-player ROMs, _doLoad takes an array. */
 	pendingPlayers = n;
-	pendingLoad = true;
-	menuActive = false; /* subsystem declares its count; no menu */
+	pendingLoad = false;
+	menuActive = false;
+	linkMaskApplied = 0xFFFFFFFF;
+	lastAutosaveTime = time(NULL);
+	_geometryFromPlayers(n);
 	return true;
 }
+
 
 void retro_unload_game(void) {
 	/* Diagnostic: pairs with the retro_reset line; distinguishes an unload+reload
 	 * cycle (content change, savestate state-load, netplay sync) from a reset. */
 	_spLogLine("frontend requested UNLOAD (retro_unload_game)");
+	_flushSidecarSaves();
 	sp_deinit(&sp);
 	free(romCopy);
 	romCopy = NULL;
