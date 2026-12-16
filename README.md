@@ -44,7 +44,7 @@ One feature commit on top of the upstream splitscreen snapshot:
 | **Autosave** | Flush each seat every **10 seconds** and on unload / core deinit |
 | **Load Content (boot menu)** | After you pick 2–4 players, each seat loads its own sidecar save automatically |
 | **Optional +Saves subsystems** | `gba_link_2p_saves` / `3p` / `4p` — one ROM + optional save per player (`srm`/`sav`/`sav2`/`sav3`/`sav4`) |
-| **Live link mask** | Core option **Link cable (live)** can plug/unplug seats without resetting the games |
+| **Live link mask** | Core option **Link cable (live)** Reconfigures the virtual cable without forcing a core reset. Many games still need a soft reset or to re-enter their multiplayer menu to detect the new link. |
 | **Safer unplug** | Lockstep driver deinit no longer assumes a live coordinator when a seat is removed |
 
 ### Saves
