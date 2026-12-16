@@ -17,6 +17,12 @@
 *.exe
 *.o
 *.so
+# Prebuilt RetroArch cores shipped under cores/ (see README).
+!cores/
+!cores/**
+!cores/**/*.so
+!cores/**/*.dll
+!cores/**/*.dylib
 CMakeCache.txt
 CMakeFiles
 CMakeSettings.json
