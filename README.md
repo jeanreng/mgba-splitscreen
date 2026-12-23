@@ -16,10 +16,11 @@ Prebuilt from this tree (per-player saves + live link mask). Drop the file into 
 | Android arm64 (most phones) | [mgba_splitscreen_libretro_android.so](https://github.com/jeanreng/mgba-splitscreen/raw/refs/heads/master/cores/android-arm64-v8a/mgba_splitscreen_libretro_android.so) | `Android/data/com.retroarch/files/cores/` |
 | Android armeabi-v7a (older phones) | [mgba_splitscreen_libretro_android.so](https://github.com/jeanreng/mgba-splitscreen/raw/refs/heads/master/cores/android-armeabi-v7a/mgba_splitscreen_libretro_android.so) | same as Android above |
 | Android x86_64 (Chromebooks, emulators) | [mgba_splitscreen_libretro_android.so](https://github.com/jeanreng/mgba-splitscreen/raw/refs/heads/master/cores/android-x86_64/mgba_splitscreen_libretro_android.so) | same as Android above |
+| iOS arm64 (iPhone / iPad) | [mgba_splitscreen_libretro_ios.dylib](https://github.com/jeanreng/mgba-splitscreen/raw/refs/heads/master/cores/ios-arm64/mgba_splitscreen_libretro_ios.dylib) | RetroArch `cores/` folder (Files app → On My iPhone → RetroArch → cores) |
 
 **Windows x86_64** is the desktop RetroArch DLL. It also works in **RetroArch on Xbox Dev Mode** (tested). Copy the same `.dll` into that RetroArch's cores folder the same way you would on Windows.
 
-Android builds are named `mgba_splitscreen_libretro_android.so`, which is the filename RetroArch on Android expects. Linux and Windows keep the usual `mgba_splitscreen_libretro.so` / `.dll` names. macOS is not in this drop (no Apple SDK in the build used here); build it locally with the cmake flags below if you need a `.dylib`.
+Android builds are named `mgba_splitscreen_libretro_android.so`, which is the filename RetroArch on Android expects. The iOS build is `mgba_splitscreen_libretro_ios.dylib` (arm64, iOS 12 or newer). It is not codesigned here; if the device refuses to load it, sign it with the same identity as the RetroArch app. Linux and Windows keep the usual `mgba_splitscreen_libretro.so` / `.dll` names. macOS is not in this drop (no Mac SDK in the build used here); build it locally with the cmake flags below if you need a Mac `.dylib`.
 
 1. Restart RetroArch, then **Load Content** → pick a `.gba` → **mGBA Splitscreen**.
 2. On boot, pick **how many players** (Left/Right, confirm with A/Start).
